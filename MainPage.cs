@@ -4,37 +4,47 @@ using UIKit;
 
 namespace AlertWindowLeak;
 
-// Opens a second window, shows an alert on its page and leaves it unanswered, closes the window, then checks whether
-// the closed Window can be collected. Both checks deinitialize the window's VisualDiagnosticsOverlay as it's destroyed
-// (dotnet/maui#41650), so that leak doesn't hide this one.
+// Opens a second window, shows an alert or action sheet on its page and leaves it unanswered, closes the window, then
+// checks whether the closed Window can be collected. Every check deinitializes the window's VisualDiagnosticsOverlay as
+// it's destroyed (dotnet/maui#41650), so that leak doesn't hide this one.
 public class MainPage : ContentPage
 {
     readonly Label _result = new() { Text = "Tap a button. Needs an iPad (multiple windows).", Margin = new Thickness(0, 20, 0, 0) };
 
     public MainPage()
     {
-        var open = new Button { Text = "Close a window with an alert open" };
-        open.Clicked += async (_, _) => await Run(dismissFirst: false);
-        var dismissed = new Button { Text = "Close a window with an alert open (dismiss it first)" };
-        dismissed.Clicked += async (_, _) => await Run(dismissFirst: true);
+        var layout = new VerticalStackLayout { Padding = 40, Spacing = 12 };
+        foreach (var (text, sheet, dismissFirst) in new[]
+        {
+            ("Close a window with an alert open", false, false),
+            ("Close a window with an alert open (dismiss it first)", false, true),
+            ("Close a window with an action sheet open", true, false),
+            ("Close a window with an action sheet open (dismiss it first)", true, true),
+        })
+        {
+            var button = new Button { Text = text };
+            button.Clicked += async (_, _) => await Run(sheet, dismissFirst);
+            layout.Children.Add(button);
+        }
 
-        Content = new VerticalStackLayout { Padding = 40, Spacing = 12, Children = { open, dismissed, _result } };
+        layout.Children.Add(_result);
+        Content = layout;
 
-        // SIMCTL_CHILD_REPRO_AUTORUN=open (or =dismissed) runs one check once the page is shown.
+        // SIMCTL_CHILD_REPRO_AUTORUN=open, =dismissed, =sheet or =sheet-dismissed runs one check once the page is shown.
         var autorun = Environment.GetEnvironmentVariable("REPRO_AUTORUN");
-        if (autorun is "open" or "dismissed")
+        if (autorun is "open" or "dismissed" or "sheet" or "sheet-dismissed")
         {
             Loaded += async (_, _) =>
             {
                 await Task.Delay(2000);
-                await Run(dismissFirst: autorun == "dismissed");
+                await Run(sheet: autorun.StartsWith("sheet"), dismissFirst: autorun.EndsWith("dismissed"));
             };
         }
     }
 
-    async Task Run(bool dismissFirst)
+    async Task Run(bool sheet, bool dismissFirst)
     {
-        var closed = await OpenAndCloseWindow(dismissFirst);
+        var closed = await OpenAndCloseWindow(sheet, dismissFirst);
 
         // In iPad full-screen mode, closing the front window shows the home screen; check once the app is back.
         if (UIApplication.SharedApplication.ApplicationState != UIApplicationState.Active)
@@ -51,12 +61,12 @@ public class MainPage : ContentPage
             GC.Collect();
         }
 
-        Report($"REPRO-RESULT dismissFirst={dismissFirst} closedWindowAlive={closed.IsAlive}");
+        Report($"REPRO-RESULT dialog={(sheet ? "actionSheet" : "alert")} dismissFirst={dismissFirst} closedWindowAlive={closed.IsAlive}");
     }
 
     // No reference to the window survives this method, apart from the WeakReference.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    static async Task<WeakReference> OpenAndCloseWindow(bool dismissFirst)
+    static async Task<WeakReference> OpenAndCloseWindow(bool sheet, bool dismissFirst)
     {
         var page = new ContentPage { Content = new Label { Text = "Second window", Margin = 40 } };
         var window = new Window(page);
@@ -79,8 +89,10 @@ public class MainPage : ContentPage
 
         await Task.Delay(1000);
 
-        // Left unanswered, as an alert can be when the user (or iOS) closes the window.
-        _ = page.DisplayAlertAsync("Alert", "Left open while its window closes", "OK");
+        // Left unanswered, as a dialog can be when the user (or iOS) closes the window.
+        _ = sheet
+            ? page.DisplayActionSheetAsync("Action sheet left open while its window closes", "Cancel", null, "A", "B")
+            : page.DisplayAlertAsync("Alert", "Left open while its window closes", "OK");
         await Task.Delay(1500);
 
         if (dismissFirst &&
